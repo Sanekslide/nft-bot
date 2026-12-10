@@ -35,16 +35,15 @@ ADMIN_ID = int(os.getenv("ADMIN_ID", "6994128871"))
 DB_PATH = "gifts.db"
 
 # === ВЕРСИЯ БОТА И СПИСОК ИЗМЕНЕНИЙ ===
-# При смене BOT_VERSION на новую (например, "2.1") бот при старте автоматически разошлет RELEASE_NOTES всем пользователям
 BOT_VERSION = "2.1"
 RELEASE_NOTES = (
     f"🚀 **Бот обновился до версии {BOT_VERSION}!**\n\n"
     "**Что нового добавилось:**\n"
-    "• **Кнопки и мультивыбор коллекций** — больше не нужно вводить названия вручную\n"
+    "• **Удобные страницы коллекций** — кнопка «Далее» теперь всегда сверху, а списки разбиты на аккуратные страницы\n"
+    "• **Мультивыбор коллекций кнопками** и ручной ввод через запятую\n"
     "• **Охота по % редкости модели** (≤ 0.5%, ≤ 1%, ≤ 2%) и фильтр **красивых номеров** (`#1–#99`, `#777`, `#1000`)\n"
     "• **Поиск по узору (Pattern)** и авторасчет выгоды от флора модели (`-58% 🔥`)\n"
-    "• **Turbo-снайпер 24/7** — приоритетный опрос коллекций из ваших подписок каждые 6 секунд\n"
-    "• **Бэкап подписок и базы** через `/export`\n\n"
+    "• **Turbo-снайпер 24/7** и бэкап подписок через `/export`\n\n"
     "Нажмите /start, чтобы открыть обновленное меню!"
 )
 
@@ -68,6 +67,7 @@ KNOWN_COLLECTIONS: dict[int, str] = {
 }
 
 POPULAR_BACKDROPS = ["Black", "Onyx Black", "Midnight Blue", "Gold", "Cyberpunk", "Pure Gold"]
+COLLECTIONS_PER_PAGE = 14
 BACKGROUND_CYCLE_DELAY = 25
 TURBO_CYCLE_DELAY = 6
 
@@ -352,7 +352,6 @@ db = GiftDatabase(DB_PATH)
 
 
 async def broadcast_release_notes(bot: Bot):
-    """Автоматически отправляет всем пользователям уведомление при выходе новой BOT_VERSION."""
     user_ids = await db.get_users_for_version_notify(BOT_VERSION)
     if not user_ids:
         return
@@ -368,11 +367,10 @@ async def broadcast_release_notes(bot: Bot):
             )
             await db.set_user_notified_version(uid, BOT_VERSION)
             sent += 1
-            await asyncio.sleep(0.05)  # Защита от лимита 30 сообщ./сек.
+            await asyncio.sleep(0.05)
         except TelegramRetryAfter as e:
             await asyncio.sleep(e.retry_after + 1)
         except TelegramForbiddenError:
-            # Пользователь заблокировал бота — помечаем, чтобы не пытаться снова
             await db.set_user_notified_version(uid, BOT_VERSION)
         except Exception as e:
             logger.warning(f"Ошибка отправки обновления пользователю {uid}: {e}")
@@ -610,11 +608,20 @@ def get_main_keyboard() -> InlineKeyboardMarkup:
     ])
 
 
-def get_collections_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
+def get_collections_keyboard(selected: list[str], page: int = 0) -> InlineKeyboardMarkup:
     names = sorted(set(KNOWN_COLLECTIONS.values()))
-    rows = []
+    total_pages = max(1, (len(names) + COLLECTIONS_PER_PAGE - 1) // COLLECTIONS_PER_PAGE)
+    page = max(0, min(page, total_pages - 1))
+
+    # Кнопка "Далее" закреплена в самом верху, чтобы не пришлось листать вниз
+    done_label = f"➡️ Далее ({len(selected)} выбр.)" if selected else "➡️ Далее (Все)"
+    rows = [[InlineKeyboardButton(text=done_label, callback_data="done_cols")]]
+
+    start_idx = page * COLLECTIONS_PER_PAGE
+    page_items = names[start_idx : start_idx + COLLECTIONS_PER_PAGE]
+
     row = []
-    for name in names:
+    for name in page_items:
         mark = "✅ " if name in selected else ""
         row.append(InlineKeyboardButton(text=f"{mark}{name}", callback_data=f"tog_col:{name}"))
         if len(row) == 2:
@@ -623,12 +630,19 @@ def get_collections_keyboard(selected: list[str]) -> InlineKeyboardMarkup:
     if row:
         rows.append(row)
 
+    if total_pages > 1:
+        nav_row = []
+        if page > 0:
+            nav_row.append(InlineKeyboardButton(text="⬅️ Назад", callback_data=f"col_page:{page - 1}"))
+        nav_row.append(InlineKeyboardButton(text=f"📄 {page + 1}/{total_pages}", callback_data="noop"))
+        if page < total_pages - 1:
+            nav_row.append(InlineKeyboardButton(text="Вперед ➡️", callback_data=f"col_page:{page + 1}"))
+        rows.append(nav_row)
+
     rows.append([
         InlineKeyboardButton(text="✍️ Ввести текстом", callback_data="manual_col"),
         InlineKeyboardButton(text="🌐 Все коллекции", callback_data="all_cols"),
     ])
-    done_label = f"➡️ Далее ({len(selected)} выбр.)" if selected else "➡️ Далее (Все)"
-    rows.append([InlineKeyboardButton(text=done_label, callback_data="done_cols")])
     rows.append([InlineKeyboardButton(text="❌ Отменить", callback_data="cancel_search")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -700,7 +714,6 @@ async def cmd_start(message: Message, state: FSMContext):
     )
 
 
-# === КОМАНДА ДЛЯ РУЧНОЙ РАССЫЛКИ ОБНОВЛЕНИЙ АДМИНОМ ===
 @router.message(Command("update"))
 async def cmd_broadcast_update(message: Message, bot: Bot):
     if message.from_user.id != ADMIN_ID:
@@ -734,6 +747,11 @@ async def cmd_broadcast_update(message: Message, bot: Bot):
     await status_msg.edit_text(f"✅ Рассылка завершена! Уведомлено пользователей: **{sent} из {len(user_ids)}**.", parse_mode="Markdown")
 
 
+@router.callback_query(F.data == "noop")
+async def noop_callback(callback: CallbackQuery):
+    await callback.answer()
+
+
 @router.callback_query(F.data == "cancel_search")
 async def cancel_search(callback: CallbackQuery, state: FSMContext):
     await state.clear()
@@ -741,17 +759,28 @@ async def cancel_search(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+# --- ШАГ 1: Коллекции (мультивыбор кнопками со страницами или текстом) ---
 @router.callback_query(F.data == "start_search")
 async def start_search(callback: CallbackQuery, state: FSMContext):
     await state.clear()
     await db.register_user(callback.from_user.id, callback.from_user.username)
     await state.set_state(SearchStates.selecting_collections)
-    await state.update_data(titles=[])
+    await state.update_data(titles=[], col_page=0)
     await callback.message.edit_text(
-        "**Шаг 1/6. Выберите одну или несколько коллекций:**\n(Нажимайте на кнопки ниже или нажмите «Далее», чтобы искать по всем)",
+        "**Шаг 1/6. Выберите одну или несколько коллекций:**\n(Нажимайте на кнопки ниже или нажмите «Далее» вверху, чтобы искать по всем)",
         parse_mode="Markdown",
-        reply_markup=get_collections_keyboard([])
+        reply_markup=get_collections_keyboard([], page=0)
     )
+    await callback.answer()
+
+
+@router.callback_query(SearchStates.selecting_collections, F.data.startswith("col_page:"))
+async def change_collection_page(callback: CallbackQuery, state: FSMContext):
+    page = int(callback.data.split(":", 1)[1])
+    data = await state.get_data()
+    selected: list[str] = data.get("titles", [])
+    await state.update_data(col_page=page)
+    await callback.message.edit_reply_markup(reply_markup=get_collections_keyboard(selected, page=page))
     await callback.answer()
 
 
@@ -760,12 +789,13 @@ async def toggle_collection(callback: CallbackQuery, state: FSMContext):
     col_name = callback.data.split(":", 1)[1]
     data = await state.get_data()
     selected: list[str] = data.get("titles", [])
+    page: int = data.get("col_page", 0)
     if col_name in selected:
         selected.remove(col_name)
     else:
         selected.append(col_name)
     await state.update_data(titles=selected)
-    await callback.message.edit_reply_markup(reply_markup=get_collections_keyboard(selected))
+    await callback.message.edit_reply_markup(reply_markup=get_collections_keyboard(selected, page=page))
     await callback.answer()
 
 
@@ -810,6 +840,7 @@ async def skip_manual_title(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+# --- ШАГ 2: Модель или порог редкости ---
 async def ask_model_step(message: Message, state: FSMContext, is_edit: bool = False):
     await state.set_state(SearchStates.waiting_model_and_rarity)
     text = (
@@ -849,6 +880,7 @@ async def process_model_or_rarity_text(message: Message, state: FSMContext):
     await ask_backdrop_step(message, state)
 
 
+# --- ШАГ 3: Фон (Backdrop) ---
 async def ask_backdrop_step(message: Message, state: FSMContext, is_edit: bool = False):
     await state.set_state(SearchStates.selecting_backdrop)
     text = "**Шаг 3/6. Выберите фон (Backdrop):**\nНажмите популярный фон кнопкой или введите свой текстом:"
@@ -877,6 +909,7 @@ async def process_backdrop_text(message: Message, state: FSMContext):
     await ask_pattern_step(message, state)
 
 
+# --- ШАГ 4: Узор (Pattern) ---
 async def ask_pattern_step(message: Message, state: FSMContext, is_edit: bool = False):
     await state.set_state(SearchStates.waiting_pattern)
     text = "**Шаг 4/6. Введите узор/символ (Pattern)** или нажмите «Пропустить»:"
@@ -897,6 +930,7 @@ async def process_pattern(message: Message, state: FSMContext):
     await ask_nice_num_step(message, state)
 
 
+# --- ШАГ 5: Красивые номера ---
 async def ask_nice_num_step(message: Message, state: FSMContext, is_edit: bool = False):
     await state.set_state(SearchStates.selecting_nice_num)
     text = "**Шаг 5/6. Фильтр по номеру подарка:**"
@@ -912,6 +946,7 @@ async def pick_nice_num(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
+# --- ШАГ 6: Максимальная цена ---
 async def ask_price_step(message: Message, state: FSMContext, is_edit: bool = False):
     await state.set_state(SearchStates.waiting_max_price)
     text = "**Шаг 6/6. Введите максимальную цену в TON** (например: `10.5`) или нажмите «Пропустить»:"
@@ -970,6 +1005,7 @@ async def execute_search_and_reply(message: Message, state: FSMContext, is_edit:
         await message.answer(text, parse_mode="Markdown", disable_web_page_preview=True, reply_markup=get_results_keyboard())
 
 
+# --- ПОДПИСКИ И БЭКАП ---
 @router.callback_query(F.data == "subscribe_last")
 async def subscribe_last_search(callback: CallbackQuery, state: FSMContext):
     data = await state.get_data()
@@ -1108,7 +1144,6 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     logger.info(f"Aiogram бот Pro v{BOT_VERSION} запущен.")
 
-    # Автоматическая рассылка списка обновлений всем пользователям, кто еще не получал текущую версию
     await broadcast_release_notes(bot)
 
     await asyncio.gather(run_parser(bot), dp.start_polling(bot))
