@@ -114,7 +114,8 @@ def parse_gift_attributes(attributes: list) -> dict:
     for attr in attributes:
         if isinstance(attr, types.StarGiftAttributeModel):
             parsed["model"] = attr.name
-            parsed["model_rarity"] = attr.rarity_permille / 10
+            permille = getattr(attr, "rarity_permille", None) or getattr(getattr(attr, "rarity", None), "permille", None)
+            parsed["model_rarity"] = round(permille / 10, 2) if permille else None
         elif isinstance(attr, types.StarGiftAttributeBackdrop):
             parsed["backdrop"] = attr.name
         elif isinstance(attr, types.StarGiftAttributePattern):
